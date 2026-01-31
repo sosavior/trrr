@@ -1,0 +1,162 @@
+import React, { useState, useEffect } from 'react';
+import { Layout } from './components/Layout';
+import { Home } from './views/Home';
+import { QuoteForm } from './views/QuoteForm';
+import { Results } from './views/Results';
+import { History } from './views/History';
+import { Login } from './views/Login';
+import { Upgrade } from './views/Upgrade';
+import { ViewState, User, QuoteInput, QuoteAnalysis } from './types';
+import { analyzeQuote } from './services/geminiService';
+
+export default function App() {
+  const [view, setView] = useState<ViewState>('HOME');
+  const [user, setUser] = useState<User | null>(null);
+  const [currentAnalysis, setCurrentAnalysis] = useState<{ input: QuoteInput; analysis: QuoteAnalysis } | null>(null);
+  const [isRequestingSecondOpinion, setIsRequestingSecondOpinion] = useState(false);
+
+  useEffect(() => {
+    try {
+      const savedUser = localStorage.getItem('fairprice_user');
+      if (savedUser) {
+        setUser(JSON.parse(savedUser));
+      }
+    } catch (error) {
+      console.error('Failed to load user data from localStorage:', error);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (user) {
+      try {
+        localStorage.setItem('fairprice_user', JSON.stringify(user));
+      } catch (error) {
+        console.error('Failed to save user data to localStorage:', error);
+      }
+    }
+  }, [user]);
+
+  // Expiry check for temporary Pro status
+  useEffect(() => {
+    if (user && user.isTempPro && user.tempProUntil) {
+      if (new Date() > new Date(user.tempProUntil)) {
+        setUser({ ...user, isTempPro: false, tempProUntil: undefined });
+      }
+    }
+  }, [user]);
+
+  const handleLogin = (email: string) => {
+    const newUser: User = {
+      email,
+      isPro: false,
+      quoteHistory: [],
+      referrals: 0,
+      shares: 0,
+      negotiationSuccessCount: 0
+    };
+    setUser(newUser);
+    setView('HOME');
+  };
+
+  const handleAudit = async (input: QuoteInput) => {
+    const analysis = await analyzeQuote(input);
+    const inputWithId = { ...input, id: Date.now().toString() };
+    const updatedUser = user ? {
+      ...user,
+      quoteHistory: [{ input: inputWithId, analysis }, ...user.quoteHistory]
+    } : null;
+    
+    if (updatedUser) setUser(updatedUser);
+    setCurrentAnalysis({ input: inputWithId, analysis });
+    setView('RESULTS');
+  };
+
+  const handleSecondOpinion = async () => {
+    if (!currentAnalysis) return;
+    setIsRequestingSecondOpinion(true);
+    try {
+      const res = await analyzeQuote(currentAnalysis.input, true);
+      const updatedAnalysis = { ...currentAnalysis.analysis, secondOpinion: res };
+      setCurrentAnalysis({ ...currentAnalysis, analysis: updatedAnalysis });
+      
+      if (user) {
+        const updatedHistory = user.quoteHistory.map(h => 
+          h.input.id === currentAnalysis.input.id ? { ...h, analysis: updatedAnalysis } : h
+        );
+        setUser({ ...user, quoteHistory: updatedHistory });
+      }
+    } catch (e) {
+      alert("Deep market scrutiny failed. Try again in a moment.");
+    } finally {
+      setIsRequestingSecondOpinion(false);
+    }
+  };
+
+  const isUserPro = !!(user?.isPro || (user?.isTempPro && user?.tempProUntil && new Date() < new Date(user.tempProUntil)));
+
+  const renderView = () => {
+    switch (view) {
+      case 'HOME': return <Home onStart={() => setView('FORM')} />;
+      case 'FORM': return (
+        <QuoteForm 
+          user={user} 
+          isPro={isUserPro}
+          onAnalyze={(input) => handleAudit(input)} 
+          onLoginRequired={() => setView('LOGIN')}
+          onUpgradeRequired={() => setView('UPGRADE')}
+        />
+      );
+      case 'RESULTS': return currentAnalysis && (
+        <Results 
+          input={currentAnalysis.input} 
+          analysis={currentAnalysis.analysis} 
+          onNewQuote={() => setView('FORM')}
+          onGetSecondOpinion={handleSecondOpinion}
+          isLoadingSecondOpinion={isRequestingSecondOpinion}
+          onFeedback={(f) => {
+            if (!user) return;
+            const isSuccess = f === 'negotiated_success';
+            if (isSuccess) {
+              const newCount = user.negotiationSuccessCount + 1;
+              let updatedUser = { ...user, negotiationSuccessCount: newCount };
+              
+              if (newCount === 20 && !user.isPro) {
+                const until = new Date();
+                until.setDate(until.getDate() + 7);
+                updatedUser = {
+                  ...updatedUser,
+                  isTempPro: true,
+                  tempProUntil: until.toISOString()
+                };
+                alert("🏆 MASTER NEGOTIATOR! You've unlocked 1 week of FREE Pro access!");
+              } else {
+                alert("Feedback recorded! You are making the market more transparent.");
+              }
+              setUser(updatedUser);
+            } else {
+              alert("Feedback recorded! Thank you for helping the community.");
+            }
+          }}
+          onShare={() => alert("Shared! Your community impact score has increased.")}
+          onRefer={() => alert("Referral link copied!")}
+        />
+      );
+      case 'HISTORY': return user && (
+        <History 
+          user={user}
+          history={user.quoteHistory} 
+          onViewDetails={(item) => { setCurrentAnalysis(item); setView('RESULTS'); }} 
+        />
+      );
+      case 'LOGIN': return <Login onLogin={handleLogin} />;
+      case 'UPGRADE': return <Upgrade onUpgrade={() => { if(user) setUser({ ...user, isPro: true }); setView('HOME'); }} onBack={() => setView('FORM')} />;
+      default: return <Home onStart={() => setView('FORM')} />;
+    }
+  };
+
+  return (
+    <Layout activeView={view} onNavigate={setView} isLoggedIn={!!user} isPro={isUserPro} onLogout={() => { setUser(null); localStorage.removeItem('fairprice_user'); setView('HOME'); }}>
+      {renderView()}
+    </Layout>
+  );
+}
